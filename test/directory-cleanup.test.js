@@ -260,3 +260,27 @@ test("dry-run preserves the fail-closed whitelist rule", async () => {
   assert.deepEqual(h.posts, []);
   assert.equal(h.logs.some((line) => line.startsWith("Dry-run planned")), false);
 });
+
+test("limits parallel requests and finishes children before parent", async () => {
+  const names = Array.from({ length: 12 }, (_, i) => "map" + i);
+  let reads = 0, writes = 0, peakReads = 0, peakWrites = 0, completed = 0;
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  await harness({}).run({ api: {
+    async get(endpoint, { params: { directory } }) {
+      peakReads = Math.max(peakReads, ++reads);
+      await tick();
+      reads--;
+      return { data: directory === target ? [...names.map(dir), file("old")] : [dir("data"), file("old")] };
+    },
+    async post(endpoint, { root }) {
+      assert.equal(reads, 0);
+      if (root === target) assert.equal(completed, names.length);
+      peakWrites = Math.max(peakWrites, ++writes);
+      await tick();
+      writes--;
+      completed++;
+      return { status: 204 };
+    },
+  } });
+  assert.deepEqual([peakReads, peakWrites, completed], [5, 3, 13]);
+});

@@ -4,7 +4,7 @@ const fs = require("fs").promises;
 const path = require("path");
 const tunnel = require("tunnel");
 const FormData = require("form-data");
-const { deleteAllFilesInDirectory } = require("./directory-cleanup");
+const { deleteAllFilesInDirectory, apiDetails } = require("./directory-cleanup");
 const { normalizeServerPath } = require("./server-path");
 const { parseFilesList } = require("./file-filter");
 const { prepareUploads } = require("./upload-preflight");
@@ -29,20 +29,30 @@ async function main() {
 
     for (const serverId of serverIds) {
       core.debug(`Processing server ${serverId}`);
+      let staged;
+      const secrets = [settings.apiKey, settings.proxy];
       if (settings.deleteFilesInDir && targetPath.endsWith("/")) {
         await deleteAllFilesInDirectory({
           api: axios, logger: core, serverId, targetPath,
           filesType: settings.filesType, filesList: settings.filesList,
           deleteBatchSize: settings.deleteBatchSize, secrets: [settings.apiKey, settings.proxy],
           dryRun: settings.cleanupDryRun,
+          beforeDelete: async () => {
+            if (uploads.length !== 1 || !decompressTarget || !/\.zip$/i.test(uploads[0].targetFile)) return;
+            const name = `deploy-${require("node:crypto").randomUUID()}.zip`;
+            staged = path.posix.join(targetPath, name);
+            await uploadFile(serverId, staged, uploads[0].buffer, secrets);
+            core.info(`Staged ${staged} before cleanup`);
+          },
         });
       }
       if (settings.cleanupDryRun) continue;
 
-      for (const { source, targetFile, buffer } of uploads) {
+      for (const { source, targetFile: destination, buffer } of uploads) {
+        const targetFile = staged || destination;
         core.debug(`Processing source ${source}`);
 
-        await uploadFile(serverId, targetFile, buffer);
+        if (!staged) await uploadFile(serverId, targetFile, buffer, secrets);
 
         if (decompressTarget && isArchiveFile(targetFile)) {
           await decompressFile(serverId, targetFile);
@@ -192,11 +202,11 @@ function isArchiveFile(fileName) {
   return [".zip", ".tar", ".tar.gz", ".tgz", ".rar"].includes(ext);
 }
 
-async function uploadFile(serverId, targetFile, buffer) {
+async function uploadFile(serverId, targetFile, buffer, secrets) {
   const fileName = path.posix.basename(targetFile);
   const parent = path.posix.dirname(targetFile);
   const directory = normalizeServerPath(parent);
-  let lastError;
+  core.info(`Upload size=${buffer.length} bytes`);
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
       const signedResponse = await axios.get(
@@ -226,22 +236,15 @@ async function uploadFile(serverId, targetFile, buffer) {
       });
       return;
     } catch (error) {
-      lastError = error;
-    }
-
-    if (attempt < 3) {
-      core.warning(`Upload attempt ${attempt} failed: ${lastError.message}. Retrying...`);
+      const status = error.response?.status;
+      const reason = apiDetails(error, secrets);
+      if (attempt === 3 || (status && status < 500 && ![408, 429].includes(status))) {
+        throw new Error(`Upload failed for ${targetFile} on attempt ${attempt}, HTTP ${status ?? "unknown"}: ${reason}`);
+      }
+      core.warning(`Upload attempt ${attempt} failed: ${reason}. Retrying...`);
+      await new Promise(resolve => setTimeout(resolve, 500 * 2 ** (attempt - 1)));
     }
   }
-
-  const apiErrors = lastError?.response?.data?.errors;
-  const details = Array.isArray(apiErrors)
-    ? apiErrors.map((error) => error.detail).filter(Boolean).join("; ")
-    : "";
-  throw new Error(
-    `Failed to upload ${targetFile} to server ${serverId} after 3 attempts: ` +
-    (details || lastError.message)
-  );
 }
 
 async function restartServer(serverId) {

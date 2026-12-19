@@ -12871,7 +12871,7 @@ function apiDetails(error, secrets) {
 
 async function deleteAllFilesInDirectory({
   api, logger, serverId, targetPath, filesType = "blacklist", filesList = [],
-  deleteBatchSize = 0, secrets = [], dryRun = false,
+  deleteBatchSize = 0, secrets = [], dryRun = false, beforeDelete,
 }) {
   if (!Number.isSafeInteger(deleteBatchSize) || deleteBatchSize < 0) {
     throw new Error("delete-batch-size must be a nonnegative integer (0 keeps one batch per directory)");
@@ -12902,7 +12902,7 @@ async function deleteAllFilesInDirectory({
     } catch (error) {
       const failureStatus = error.response?.status ?? status ?? "unavailable";
       const safety = context.operation === "delete"
-        ? "Batch may have been partially deleted; it was not retried. Cleanup incomplete; upload stopped."
+        ? "Batch may have been partially deleted; it was not retried. Cleanup incomplete; deployment stopped."
         : "Cleanup planning stopped before any deletions; upload stopped.";
       throw new Error(`Cleanup ${description} failed; HTTP status=${failureStatus}; details=${apiDetails(error, secrets)}. ${safety}`);
     }
@@ -12911,13 +12911,37 @@ async function deleteAllFilesInDirectory({
   logger.info(`${dryRun ? "Planning cleanup (dry-run)" : "Deleting files"} in ${safe(targetPath)} on server ${safe(serverId)} with ${safe(filesType)} mode`);
   // Finish all listing, schema validation and whitelist checks before the
   // first mutation. Failed listing must never become an empty directory.
+  const started = Date.now();
+  let listings = 0;
+  let deleted = 0;
+  let batches = 0;
+  async function read(directory) {
+    for (let attempt = 0; ; attempt++) {
+      listings++;
+      try {
+        return await api.get(`${endpointRoot}/list`, { params: { directory } });
+      } catch (error) {
+        const status = error.response?.status;
+        if (attempt >= 2 || ![429, 500, 502, 503, 504].includes(status)) throw error;
+        const header = error.response.headers?.["retry-after"];
+        const delay = Math.max(500 * 2 ** attempt, Number(header || 0) * 1000);
+        if (!Number.isFinite(delay) || delay > 30000) throw error;
+        logger.info(`Listing HTTP ${status}, retrying in ${delay}ms`);
+        await new Promise(resolve => setTimeout(resolve, delay));
+      }
+    }
+  }
   const operations = await collectDeletionPlan((directory) => request({
     operation: "listing", method: "GET", endpoint: `${endpointRoot}/list`, directory,
-  }, () => api.get(`${endpointRoot}/list`, { params: { directory } })), target, filesType, filesList);
+  }, () => read(directory)), target, filesType, filesList);
 
-  for (const { root, files } of operations) {
+  const planned = Date.now();
+  if (!dryRun) await beforeDelete?.();
+  let failure;
+  async function remove({ root, files }) {
     const size = deleteBatchSize || files.length;
     for (let offset = 0; offset < files.length; offset += size) {
+      if (failure) return;
       const batch = files.slice(offset, offset + size);
       if (dryRun) {
         logger.info(`Dry-run planned ${describe({ operation: "delete", method: "POST", endpoint: `${endpointRoot}/delete`, directory: root, files: batch })}`);
@@ -12929,13 +12953,38 @@ async function deleteAllFilesInDirectory({
       await request({
         operation: "delete", method: "POST", endpoint: `${endpointRoot}/delete`, directory: root, files: batch,
       }, () => api.post(`${endpointRoot}/delete`, { root, files: batch }));
+      deleted += batch.length;
+      batches++;
       logger.info(`Deleted ${batch.length} items from ${safe(root)}`);
     }
   }
+  // Finish deeper directories before starting any parent batch.
+  const levels = new Map();
+  for (const operation of operations) {
+    const depth = operation.root.split("/").filter(Boolean).length;
+    if (!levels.has(depth)) levels.set(depth, []);
+    levels.get(depth).push(operation);
+  }
+  for (const depth of [...levels.keys()].sort((a, b) => b - a)) {
+    const queue = levels.get(depth).values();
+    async function worker() {
+      try {
+        for (const operation of queue) {
+          if (failure) return;
+          await remove(operation);
+        }
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    await Promise.all(Array.from({ length: dryRun ? 1 : 3 }, worker));
+    if (failure) throw failure;
+  }
+  logger.info(`Cleanup scan_ms=${planned - started} cleanup_ms=${Date.now() - planned} listings=${listings} batches=${batches} deleted=${deleted}`);
   if (!operations.length) logger.info(`No files to delete after applying ${safe(filesType)} filter`);
 }
 
-module.exports = { deleteAllFilesInDirectory };
+module.exports = { deleteAllFilesInDirectory, apiDetails };
 
 
 /***/ }),
@@ -13048,14 +13097,33 @@ async function collectDeletionPlan(listDirectory, targetPath, filesType, filesLi
 
   const basePath = normalizeServerPath(targetPath);
 
+  // Limit only HTTP calls. A parent waiting for children must release its slot.
+  const waiting = [];
+  let active = 0;
+  let failure;
+  async function list(directory) {
+    if (active >= 5) await new Promise(resolve => waiting.push(resolve));
+    else active++;
+    try {
+      if (failure) throw failure;
+      return validateListing(await listDirectory(directory), directory);
+    } catch (error) {
+      failure ??= error;
+      throw failure;
+    } finally {
+      if (waiting.length) waiting.shift()();
+      else active--;
+    }
+  }
+
   async function visit(directory, relativeDirectory) {
-    const items = validateListing(await listDirectory(directory), directory);
+    const items = await list(directory);
     const operations = [];
     const namesToDelete = [];
     let hasKeptItem = false;
     let matchesFound = 0;
 
-    for (const item of items) {
+    const children = items.map(async item => {
       const attributes = item.attributes || item;
       const { name } = attributes;
       const itemIsDirectory = isDirectory(attributes);
@@ -13070,10 +13138,9 @@ async function collectDeletionPlan(listDirectory, targetPath, filesType, filesLi
         if (matches) {
           namesToDelete.push(name);
         } else if (itemIsDirectory) {
-          const child = await visit(path.posix.join(directory, name), relativePath);
-          for (const operation of child.operations) operations.push(operation);
+          return visit(path.posix.join(directory, name), relativePath);
         }
-        continue;
+        return;
       }
 
       if (matches) {
@@ -13083,18 +13150,27 @@ async function collectDeletionPlan(listDirectory, targetPath, filesType, filesLi
         pattern.hasPath && mayContainMatch(relativePath, serverPath, [pattern]))) {
         throw new Error(`Cannot verify whitelist descendants through symbolic link ${JSON.stringify(serverPath)}; deletion stopped`);
       } else if (itemIsDirectory && mayContainMatch(relativePath, serverPath, filesList)) {
-        const child = await visit(path.posix.join(directory, name), relativePath);
-        matchesFound += child.matchesFound;
-        if (child.hasKeptItem) {
-          hasKeptItem = true;
-          for (const operation of child.operations) operations.push(operation);
-        } else {
-          namesToDelete.push(name);
-        }
+        return visit(path.posix.join(directory, name), relativePath);
       } else {
         namesToDelete.push(name);
       }
+    });
+
+    const results = await Promise.allSettled(children);
+    for (const [index, result] of results.entries()) {
+      if (result.status === "rejected") throw result.reason;
+      const child = result.value;
+      if (!child) continue;
+      matchesFound += child.matchesFound;
+      if (mode === "whitelist" && !child.hasKeptItem) {
+        namesToDelete.push((items[index].attributes || items[index]).name);
+      } else {
+        hasKeptItem ||= child.hasKeptItem;
+        for (const operation of child.operations) operations.push(operation);
+      }
     }
+    const order = new Map(items.map((item, i) => [(item.attributes || item).name, i]));
+    namesToDelete.sort((a, b) => order.get(a) - order.get(b));
 
     if (namesToDelete.length > 0) {
       operations.push({ root: directory, files: namesToDelete });
@@ -13310,6 +13386,14 @@ module.exports = require("https");
 
 "use strict";
 module.exports = require("net");
+
+/***/ }),
+
+/***/ 6005:
+/***/ ((module) => {
+
+"use strict";
+module.exports = require("node:crypto");
 
 /***/ }),
 
@@ -22296,7 +22380,7 @@ const fs = (__nccwpck_require__(7147).promises);
 const path = __nccwpck_require__(1017);
 const tunnel = __nccwpck_require__(4294);
 const FormData = __nccwpck_require__(4334);
-const { deleteAllFilesInDirectory } = __nccwpck_require__(2524);
+const { deleteAllFilesInDirectory, apiDetails } = __nccwpck_require__(2524);
 const { normalizeServerPath } = __nccwpck_require__(2706);
 const { parseFilesList } = __nccwpck_require__(4513);
 const { prepareUploads } = __nccwpck_require__(6738);
@@ -22321,20 +22405,30 @@ async function main() {
 
     for (const serverId of serverIds) {
       core.debug(`Processing server ${serverId}`);
+      let staged;
+      const secrets = [settings.apiKey, settings.proxy];
       if (settings.deleteFilesInDir && targetPath.endsWith("/")) {
         await deleteAllFilesInDirectory({
           api: axios, logger: core, serverId, targetPath,
           filesType: settings.filesType, filesList: settings.filesList,
           deleteBatchSize: settings.deleteBatchSize, secrets: [settings.apiKey, settings.proxy],
           dryRun: settings.cleanupDryRun,
+          beforeDelete: async () => {
+            if (uploads.length !== 1 || !decompressTarget || !/\.zip$/i.test(uploads[0].targetFile)) return;
+            const name = `deploy-${(__nccwpck_require__(6005).randomUUID)()}.zip`;
+            staged = path.posix.join(targetPath, name);
+            await uploadFile(serverId, staged, uploads[0].buffer, secrets);
+            core.info(`Staged ${staged} before cleanup`);
+          },
         });
       }
       if (settings.cleanupDryRun) continue;
 
-      for (const { source, targetFile, buffer } of uploads) {
+      for (const { source, targetFile: destination, buffer } of uploads) {
+        const targetFile = staged || destination;
         core.debug(`Processing source ${source}`);
 
-        await uploadFile(serverId, targetFile, buffer);
+        if (!staged) await uploadFile(serverId, targetFile, buffer, secrets);
 
         if (decompressTarget && isArchiveFile(targetFile)) {
           await decompressFile(serverId, targetFile);
@@ -22484,11 +22578,11 @@ function isArchiveFile(fileName) {
   return [".zip", ".tar", ".tar.gz", ".tgz", ".rar"].includes(ext);
 }
 
-async function uploadFile(serverId, targetFile, buffer) {
+async function uploadFile(serverId, targetFile, buffer, secrets) {
   const fileName = path.posix.basename(targetFile);
   const parent = path.posix.dirname(targetFile);
   const directory = normalizeServerPath(parent);
-  let lastError;
+  core.info(`Upload size=${buffer.length} bytes`);
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
       const signedResponse = await axios.get(
@@ -22518,22 +22612,15 @@ async function uploadFile(serverId, targetFile, buffer) {
       });
       return;
     } catch (error) {
-      lastError = error;
-    }
-
-    if (attempt < 3) {
-      core.warning(`Upload attempt ${attempt} failed: ${lastError.message}. Retrying...`);
+      const status = error.response?.status;
+      const reason = apiDetails(error, secrets);
+      if (attempt === 3 || (status && status < 500 && ![408, 429].includes(status))) {
+        throw new Error(`Upload failed for ${targetFile} on attempt ${attempt}, HTTP ${status ?? "unknown"}: ${reason}`);
+      }
+      core.warning(`Upload attempt ${attempt} failed: ${reason}. Retrying...`);
+      await new Promise(resolve => setTimeout(resolve, 500 * 2 ** (attempt - 1)));
     }
   }
-
-  const apiErrors = lastError?.response?.data?.errors;
-  const details = Array.isArray(apiErrors)
-    ? apiErrors.map((error) => error.detail).filter(Boolean).join("; ")
-    : "";
-  throw new Error(
-    `Failed to upload ${targetFile} to server ${serverId} after 3 attempts: ` +
-    (details || lastError.message)
-  );
 }
 
 async function restartServer(serverId) {

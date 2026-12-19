@@ -257,7 +257,7 @@ test("root anchoring coexists with legacy directory and nested glob protections"
     { root: `${target}/packs`, files: ["config"] },
     { root: target, files: ["assets", "old"] },
   ]);
-  assert.deepEqual(visited, [target, `${target}/packs`, `${target}/packs/world`, `${target}/packs/config`, `${target}/assets`, `${target}/assets/logs`]);
+  assert.deepEqual(visited.sort(), [target, `${target}/packs`, `${target}/packs/world`, `${target}/packs/config`, `${target}/assets`, `${target}/assets/logs`].sort());
 });
 
 test("anchored brace paths keep nested matches and prune unrelated branches", async () => {

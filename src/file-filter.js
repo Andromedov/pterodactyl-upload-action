@@ -103,14 +103,33 @@ async function collectDeletionPlan(listDirectory, targetPath, filesType, filesLi
 
   const basePath = normalizeServerPath(targetPath);
 
+  // Limit only HTTP calls. A parent waiting for children must release its slot.
+  const waiting = [];
+  let active = 0;
+  let failure;
+  async function list(directory) {
+    if (active >= 5) await new Promise(resolve => waiting.push(resolve));
+    else active++;
+    try {
+      if (failure) throw failure;
+      return validateListing(await listDirectory(directory), directory);
+    } catch (error) {
+      failure ??= error;
+      throw failure;
+    } finally {
+      if (waiting.length) waiting.shift()();
+      else active--;
+    }
+  }
+
   async function visit(directory, relativeDirectory) {
-    const items = validateListing(await listDirectory(directory), directory);
+    const items = await list(directory);
     const operations = [];
     const namesToDelete = [];
     let hasKeptItem = false;
     let matchesFound = 0;
 
-    for (const item of items) {
+    const children = items.map(async item => {
       const attributes = item.attributes || item;
       const { name } = attributes;
       const itemIsDirectory = isDirectory(attributes);
@@ -125,10 +144,9 @@ async function collectDeletionPlan(listDirectory, targetPath, filesType, filesLi
         if (matches) {
           namesToDelete.push(name);
         } else if (itemIsDirectory) {
-          const child = await visit(path.posix.join(directory, name), relativePath);
-          for (const operation of child.operations) operations.push(operation);
+          return visit(path.posix.join(directory, name), relativePath);
         }
-        continue;
+        return;
       }
 
       if (matches) {
@@ -138,18 +156,27 @@ async function collectDeletionPlan(listDirectory, targetPath, filesType, filesLi
         pattern.hasPath && mayContainMatch(relativePath, serverPath, [pattern]))) {
         throw new Error(`Cannot verify whitelist descendants through symbolic link ${JSON.stringify(serverPath)}; deletion stopped`);
       } else if (itemIsDirectory && mayContainMatch(relativePath, serverPath, filesList)) {
-        const child = await visit(path.posix.join(directory, name), relativePath);
-        matchesFound += child.matchesFound;
-        if (child.hasKeptItem) {
-          hasKeptItem = true;
-          for (const operation of child.operations) operations.push(operation);
-        } else {
-          namesToDelete.push(name);
-        }
+        return visit(path.posix.join(directory, name), relativePath);
       } else {
         namesToDelete.push(name);
       }
+    });
+
+    const results = await Promise.allSettled(children);
+    for (const [index, result] of results.entries()) {
+      if (result.status === "rejected") throw result.reason;
+      const child = result.value;
+      if (!child) continue;
+      matchesFound += child.matchesFound;
+      if (mode === "whitelist" && !child.hasKeptItem) {
+        namesToDelete.push((items[index].attributes || items[index]).name);
+      } else {
+        hasKeptItem ||= child.hasKeptItem;
+        for (const operation of child.operations) operations.push(operation);
+      }
     }
+    const order = new Map(items.map((item, i) => [(item.attributes || item).name, i]));
+    namesToDelete.sort((a, b) => order.get(a) - order.get(b));
 
     if (namesToDelete.length > 0) {
       operations.push({ root: directory, files: namesToDelete });

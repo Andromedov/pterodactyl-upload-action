@@ -28,7 +28,7 @@ function apiDetails(error, secrets) {
 
 async function deleteAllFilesInDirectory({
   api, logger, serverId, targetPath, filesType = "blacklist", filesList = [],
-  deleteBatchSize = 0, secrets = [], dryRun = false,
+  deleteBatchSize = 0, secrets = [], dryRun = false, beforeDelete,
 }) {
   if (!Number.isSafeInteger(deleteBatchSize) || deleteBatchSize < 0) {
     throw new Error("delete-batch-size must be a nonnegative integer (0 keeps one batch per directory)");
@@ -59,7 +59,7 @@ async function deleteAllFilesInDirectory({
     } catch (error) {
       const failureStatus = error.response?.status ?? status ?? "unavailable";
       const safety = context.operation === "delete"
-        ? "Batch may have been partially deleted; it was not retried. Cleanup incomplete; upload stopped."
+        ? "Batch may have been partially deleted; it was not retried. Cleanup incomplete; deployment stopped."
         : "Cleanup planning stopped before any deletions; upload stopped.";
       throw new Error(`Cleanup ${description} failed; HTTP status=${failureStatus}; details=${apiDetails(error, secrets)}. ${safety}`);
     }
@@ -68,13 +68,37 @@ async function deleteAllFilesInDirectory({
   logger.info(`${dryRun ? "Planning cleanup (dry-run)" : "Deleting files"} in ${safe(targetPath)} on server ${safe(serverId)} with ${safe(filesType)} mode`);
   // Finish all listing, schema validation and whitelist checks before the
   // first mutation. Failed listing must never become an empty directory.
+  const started = Date.now();
+  let listings = 0;
+  let deleted = 0;
+  let batches = 0;
+  async function read(directory) {
+    for (let attempt = 0; ; attempt++) {
+      listings++;
+      try {
+        return await api.get(`${endpointRoot}/list`, { params: { directory } });
+      } catch (error) {
+        const status = error.response?.status;
+        if (attempt >= 2 || ![429, 500, 502, 503, 504].includes(status)) throw error;
+        const header = error.response.headers?.["retry-after"];
+        const delay = Math.max(500 * 2 ** attempt, Number(header || 0) * 1000);
+        if (!Number.isFinite(delay) || delay > 30000) throw error;
+        logger.info(`Listing HTTP ${status}, retrying in ${delay}ms`);
+        await new Promise(resolve => setTimeout(resolve, delay));
+      }
+    }
+  }
   const operations = await collectDeletionPlan((directory) => request({
     operation: "listing", method: "GET", endpoint: `${endpointRoot}/list`, directory,
-  }, () => api.get(`${endpointRoot}/list`, { params: { directory } })), target, filesType, filesList);
+  }, () => read(directory)), target, filesType, filesList);
 
-  for (const { root, files } of operations) {
+  const planned = Date.now();
+  if (!dryRun) await beforeDelete?.();
+  let failure;
+  async function remove({ root, files }) {
     const size = deleteBatchSize || files.length;
     for (let offset = 0; offset < files.length; offset += size) {
+      if (failure) return;
       const batch = files.slice(offset, offset + size);
       if (dryRun) {
         logger.info(`Dry-run planned ${describe({ operation: "delete", method: "POST", endpoint: `${endpointRoot}/delete`, directory: root, files: batch })}`);
@@ -86,10 +110,35 @@ async function deleteAllFilesInDirectory({
       await request({
         operation: "delete", method: "POST", endpoint: `${endpointRoot}/delete`, directory: root, files: batch,
       }, () => api.post(`${endpointRoot}/delete`, { root, files: batch }));
+      deleted += batch.length;
+      batches++;
       logger.info(`Deleted ${batch.length} items from ${safe(root)}`);
     }
   }
+  // Finish deeper directories before starting any parent batch.
+  const levels = new Map();
+  for (const operation of operations) {
+    const depth = operation.root.split("/").filter(Boolean).length;
+    if (!levels.has(depth)) levels.set(depth, []);
+    levels.get(depth).push(operation);
+  }
+  for (const depth of [...levels.keys()].sort((a, b) => b - a)) {
+    const queue = levels.get(depth).values();
+    async function worker() {
+      try {
+        for (const operation of queue) {
+          if (failure) return;
+          await remove(operation);
+        }
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    await Promise.all(Array.from({ length: dryRun ? 1 : 3 }, worker));
+    if (failure) throw failure;
+  }
+  logger.info(`Cleanup scan_ms=${planned - started} cleanup_ms=${Date.now() - planned} listings=${listings} batches=${batches} deleted=${deleted}`);
   if (!operations.length) logger.info(`No files to delete after applying ${safe(filesType)} filter`);
 }
 
-module.exports = { deleteAllFilesInDirectory };
+module.exports = { deleteAllFilesInDirectory, apiDetails };
