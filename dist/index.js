@@ -12937,11 +12937,10 @@ async function deleteAllFilesInDirectory({
 
   const planned = Date.now();
   if (!dryRun) await beforeDelete?.();
-  let failure;
-  async function remove({ root, files }) {
+  // Reviactyl locks the recycle bin per server. The plan already lists children first.
+  for (const { root, files } of operations) {
     const size = deleteBatchSize || files.length;
     for (let offset = 0; offset < files.length; offset += size) {
-      if (failure) return;
       const batch = files.slice(offset, offset + size);
       if (dryRun) {
         logger.info(`Dry-run planned ${describe({ operation: "delete", method: "POST", endpoint: `${endpointRoot}/delete`, directory: root, files: batch })}`);
@@ -12957,28 +12956,6 @@ async function deleteAllFilesInDirectory({
       batches++;
       logger.info(`Deleted ${batch.length} items from ${safe(root)}`);
     }
-  }
-  // Finish deeper directories before starting any parent batch.
-  const levels = new Map();
-  for (const operation of operations) {
-    const depth = operation.root.split("/").filter(Boolean).length;
-    if (!levels.has(depth)) levels.set(depth, []);
-    levels.get(depth).push(operation);
-  }
-  for (const depth of [...levels.keys()].sort((a, b) => b - a)) {
-    const queue = levels.get(depth).values();
-    async function worker() {
-      try {
-        for (const operation of queue) {
-          if (failure) return;
-          await remove(operation);
-        }
-      } catch (error) {
-        failure ??= error;
-      }
-    }
-    await Promise.all(Array.from({ length: dryRun ? 1 : 3 }, worker));
-    if (failure) throw failure;
   }
   logger.info(`Cleanup scan_ms=${planned - started} cleanup_ms=${Date.now() - planned} listings=${listings} batches=${batches} deleted=${deleted}`);
   if (!operations.length) logger.info(`No files to delete after applying ${safe(filesType)} filter`);

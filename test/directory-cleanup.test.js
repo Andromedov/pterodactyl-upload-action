@@ -261,7 +261,7 @@ test("dry-run preserves the fail-closed whitelist rule", async () => {
   assert.equal(h.logs.some((line) => line.startsWith("Dry-run planned")), false);
 });
 
-test("limits parallel requests and finishes children before parent", async () => {
+test("lists concurrently but serializes server-wide deletes and finishes children before parent", async () => {
   const names = Array.from({ length: 12 }, (_, i) => "map" + i);
   let reads = 0, writes = 0, peakReads = 0, peakWrites = 0, completed = 0;
   const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -282,5 +282,15 @@ test("limits parallel requests and finishes children before parent", async () =>
       return { status: 204 };
     },
   } });
-  assert.deepEqual([peakReads, peakWrites, completed], [5, 3, 13]);
+  assert.deepEqual([peakReads, peakWrites, completed], [5, 1, 13]);
+});
+
+test("a recycle bin lock timeout stops sibling deletes without replaying the batch", async () => {
+  const h = harness({
+    [target]: [dir("a"), dir("b")],
+    [target + "/a"]: [dir("data"), file("old")],
+    [target + "/b"]: [dir("data"), file("old")],
+  }, { postError: () => failure("LockTimeoutException") });
+  await assert.rejects(h.run(), /LockTimeoutException/);
+  assert.equal(h.posts.length, 1);
 });
